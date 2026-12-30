@@ -22,7 +22,7 @@ jobs:
 
       # The one change that makes the app save into the file it opened
       - name: Apply the in-place-saving patch
-        run: git apply --verbose artefact-in-place-saving.patch
+        run: git apply --verbose fix1.patch
 
       - uses: actions/setup-java@v6
         with:
