@@ -1,0 +1,85 @@
+# Builds the patched Artefact: takes this fork, applies the in-place-saving patch, and builds an
+# installable APK (arm64-v8a, which every current phone uses). The APK comes out of the run's
+# "Artifacts" section at the bottom — download it, unzip it, install app-debug.apk.
+#
+# Nothing here is pushed back to the repository: the patch is applied inside the run only.
+name: Build patched APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Patched APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The one change that makes the app save into the file it opened
+      - name: Apply the in-place-saving patch
+        run: git apply --verbose artefact-in-place-saving.patch
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # The Gradle the project pins (its wrapper's version and checksum)
+      - name: Install Gradle
+        run: |
+          props=android/gradle/wrapper/gradle-wrapper.properties
+          version="$(sed -n 's/^distributionUrl=.*gradle-\([0-9.]*\)-bin\.zip$/\1/p' "$props")"
+          sum="$(sed -n 's/^distributionSha256Sum=//p' "$props")"
+          if [ -z "$version" ] || [ -z "$sum" ]; then
+            echo "::error::gradle-wrapper.properties names no Gradle version and checksum"
+            exit 1
+          fi
+          zip="$RUNNER_TEMP/gradle-$version-bin.zip"
+          curl -fsSL --retry 4 -o "$zip" "https://github.com/gradle/gradle-distributions/releases/download/v$version/gradle-$version-bin.zip" \
+            || curl -fsSL --retry 4 -o "$zip" "https://services.gradle.org/distributions/gradle-$version-bin.zip"
+          echo "$sum  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-$version/bin" >>"$GITHUB_PATH"
+
+      # The Rust release and the Android targets the project pins (engine/rust-toolchain.toml)
+      - name: Install Rust
+        working-directory: engine
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: inplace-android
+          workspaces: engine -> target
+
+      - name: Install cargo-ndk and the Android NDK
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null
+
+      # Plugin downloads fail on the runners now and then: fetch them first, a few times
+      - name: Fetch Gradle plugins
+        working-directory: android
+        run: |
+          for i in 1 2 3 4; do
+            gradle help --no-daemon --no-configuration-cache -q && exit 0
+            echo "Gradle plugin fetch failed (try $i of 4), trying again"
+            sleep $((i * 20))
+          done
+          exit 1
+
+      # One ABI is enough: arm64-v8a is every phone of the last several years
+      - name: Build the APK
+        working-directory: android
+        run: gradle assembleDebug -Partefact.abis=arm64-v8a --no-daemon --no-configuration-cache
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artefact-in-place-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
