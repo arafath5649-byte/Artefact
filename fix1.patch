@@ -1,0 +1,343 @@
+From 480e20ec7b8080c1ffc71f55d249fe207a6cef00 Mon Sep 17 00:00:00 2001
+From: Artefact patch <patch@local>
+Date: Wed, 30 Dec 2026 08:29:11 +0000
+Subject: [PATCH] PDFs save into their own file when the phone lets the app
+ reach it
+
+With the phone's All files access granted (Settings > Reading > Save into the
+file itself), a document is opened where it already lies instead of being copied
+into the app, so an annotation changes the original file and no second, annotated
+copy is made. Download-folder documents work too: their real path is resolved
+from the provider's id, which is the case Android's Download provider refuses to
+write through the picker URI.
+
+Edits are also written back a moment after they are made, not only when the
+document closes, so a document left open (or a process Android kills) keeps its
+marks in the file.
+---
+ .github/workflows/ci.yml                      |  6 +-
+ android/app/src/main/AndroidManifest.xml      | 13 ++-
+ .../com/chethan616/clearpdf/MainActivity.kt   | 10 +++
+ .../clearpdf/engine/DocumentFiles.kt          | 88 +++++++++++++++++++
+ .../chethan616/clearpdf/ui/AppViewModel.kt    | 51 +++++++++++
+ .../clearpdf/ui/desk/SettingsScreen.kt        |  6 ++
+ android/app/src/main/res/values/strings.xml   |  6 ++
+ 7 files changed, 176 insertions(+), 4 deletions(-)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index f465cac..9928b64 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -114,13 +114,15 @@ jobs:
+         run: gradle assembleDebug testDebugUnitTest -Partefact.abis=arm64-v8a --no-daemon --no-configuration-cache
+ 
+       # Artefact is offline: the built app must ask for no network access, nor for the storage and
+-      # phone-state permissions a library's manifest can drag in unasked
++      # phone-state permissions a library's manifest can drag in unasked. MANAGE_EXTERNAL_STORAGE is
++      # this fork's one deliberate addition (in-place saving), so the storage patterns name the two
++      # legacy permissions exactly rather than matching any name ending in EXTERNAL_STORAGE.
+       - name: The app stays offline
+         run: |
+           aapt2="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)aapt2"
+           perms="$("$aapt2" dump permissions android/app/build/outputs/apk/debug/*.apk)"
+           echo "$perms"
+-          if grep -E "INTERNET|NETWORK_STATE|WIFI_STATE|READ_PHONE_STATE|EXTERNAL_STORAGE" <<<"$perms"; then
++          if grep -E "INTERNET|NETWORK_STATE|WIFI_STATE|READ_PHONE_STATE|(READ|WRITE)_EXTERNAL_STORAGE" <<<"$perms"; then
+             echo "::error::The app asks for a permission it must not have (see above)"
+             exit 1
+           fi
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index db89340..7b9630f 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -16,8 +16,17 @@
+ 
+     <!-- No network permission, ever: Artefact works wholly on the device.
+ 
+-         No storage permission: files come through the system's pickers (On this device lists the
+-         folders the user picks), and what the app saves goes to Downloads through the media store -->
++         Files come through the system's pickers (On this device lists the folders the user picks),
++         and what the app saves goes to Downloads through the media store.
++
++         In-place saving (this build's change): "All files access" lets a document be worked on
++         where it already lies — the engine opens the PDF's own path, so annotating changes the
++         original file instead of a copy of it. Off by default: without the grant the app behaves
++         exactly as it did before. Granted by the user in the phone's settings, from
++         Settings ▸ Reading ▸ Save into the file itself. -->
++    <uses-permission
++        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
++        tools:ignore="ScopedStorage" />
+ 
+     <!-- A library with no target SDK in its manifest (com.kyant.shapes) makes the build add these
+          three on its own, as it does for apps written before Android 1.6. Artefact uses none of
+diff --git a/android/app/src/main/java/com/chethan616/clearpdf/MainActivity.kt b/android/app/src/main/java/com/chethan616/clearpdf/MainActivity.kt
+index b44309d..4a17c14 100644
+--- a/android/app/src/main/java/com/chethan616/clearpdf/MainActivity.kt
++++ b/android/app/src/main/java/com/chethan616/clearpdf/MainActivity.kt
+@@ -204,6 +204,16 @@ open class MainActivity : ComponentActivity() {
+         // the folder picker opens at Documents, where PDFs usually are (Download itself can't be chosen)
+         val documents = android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Documents")
+         lifecycleScope.launch { for (u in vm.accessRequests) launchSafely { pickFolder.launch(documents) } }
++        // Settings ▸ Reading ▸ Save into the file itself: the phone's own "All files access" page,
++        // which is what lets a document be written where it lies instead of into a copy
++        lifecycleScope.launch {
++            for (u in vm.allFilesRequests) launchSafely {
++                startActivity(
++                    Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
++                        .setData(android.net.Uri.parse("package:$packageName")),
++                )
++            }
++        }
+         lifecycleScope.launch {
+             for (u in vm.micRequests) {
+                 // refused before: explain first (the reference's order); otherwise Android's own prompt
+diff --git a/android/app/src/main/java/com/chethan616/clearpdf/engine/DocumentFiles.kt b/android/app/src/main/java/com/chethan616/clearpdf/engine/DocumentFiles.kt
+index 2f01a6b..cc3d587 100644
+--- a/android/app/src/main/java/com/chethan616/clearpdf/engine/DocumentFiles.kt
++++ b/android/app/src/main/java/com/chethan616/clearpdf/engine/DocumentFiles.kt
+@@ -36,6 +36,13 @@ class DocumentFiles(private val context: Context) {
+             val f = File(requireNotNull(uri.path) { context.getString(R.string.files_error_no_path) })
+             if (f.canonicalPath.startsWith(context.filesDir.canonicalPath + File.separator) && !f.extension.equals("pdf", ignoreCase = true)) return f
+         }
++        // with access to the phone's storage, the document is worked on where it already lies: the
++        // engine opens the PDF's own path, so every save is a save into the original file and no
++        // copy is made at all (Settings ▸ Reading ▸ Save into the file itself)
++        originalPath(uri)?.let { path ->
++            val own = File(path)
++            if (own.isFile && own.canWrite()) return own
++        }
+         val name = displayName(uri)
+         val dir = File(workDir, sha(uri.toString())).apply { mkdirs() }
+         val target = File(dir, name)
+@@ -140,9 +147,84 @@ class DocumentFiles(private val context: Context) {
+         }.getOrNull()
+     }
+ 
++    /**
++     * Whether this build may reach the phone's shared storage itself: "All files access", which the
++     * user grants in the phone's settings (Settings ▸ Reading ▸ Save into the file itself). Android
++     * 10 and older have no such switch and let the app write what it may read.
++     */
++    fun allFilesAccess(): Boolean {
++        // Android 11 is where the switch (and the restriction it lifts) arrived
++        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return true
++        return runCatching { android.os.Environment.isExternalStorageManager() }.getOrDefault(false)
++    }
++
++    /**
++     * The real path of [uri] when the app may open that file itself, or null when the document
++     * lives behind another app (a chat, a cloud drive) and can only be read through its provider.
++     *
++     * Covers a plain path, a document on the phone's storage (the picker's "Internal storage", a
++     * folder added in On this device), and one the media store holds in Download — the last of
++     * these is the case that used to end in "Save a copy", because Android's Download provider
++     * refuses writes through the picker's document URI even though the file itself is writable.
++     */
++    fun originalPath(uri: Uri): String? {
++        if (!allFilesAccess()) return null
++        val path = when {
++            uri.scheme == ContentResolver.SCHEME_FILE -> uri.path
++            uri.scheme != ContentResolver.SCHEME_CONTENT -> null
++            uri.authority == EXTERNAL_STORAGE_DOCUMENTS -> storagePath(uri)
++            uri.authority == DOWNLOADS_DOCUMENTS -> downloadPath(uri)
++            else -> null
++        }
++        return path?.takeIf { File(it).canRead() }
++    }
++
++    /** Whether [file] is [uri]'s own file: the document worked on where it lies, not in a copy. */
++    fun isOriginal(uri: Uri, file: File): Boolean {
++        val path = originalPath(uri) ?: return false
++        return runCatching { File(path).canonicalPath == file.canonicalPath }.getOrDefault(false)
++    }
++
++    /** `primary:Download/notes.pdf` → the path that document has on the phone's storage. */
++    private fun storagePath(uri: Uri): String? {
++        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
++        val split = id.split(':', limit = 2)
++        if (split.size != 2 || split[1].isEmpty()) return null
++        val volume = if (split[0].equals("primary", ignoreCase = true)) {
++            android.os.Environment.getExternalStorageDirectory().absolutePath
++        } else {
++            "/storage/${split[0]}"
++        }
++        return "$volume/${split[1]}"
++    }
++
++    /** A Download the media store holds by number (a `msf:1234` document) → its path. */
++    private fun downloadPath(uri: Uri): String? {
++        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
++        if (id.startsWith("raw:")) return id.removePrefix("raw:")
++        val number = id.substringAfter(':', "").toLongOrNull() ?: return null
++        val download = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, number)
++        val where: Pair<String, String>? = runCatching {
++            resolver.query(
++                download,
++                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
++                null, null, null,
++            )?.use { c ->
++                if (!c.moveToFirst()) return@use null
++                val folder = c.getString(0) ?: android.os.Environment.DIRECTORY_DOWNLOADS
++                val name = c.getString(1) ?: return@use null
++                Pair(folder.trimEnd('/'), name)
++            }
++        }.getOrNull()
++        if (where == null) return null
++        return "${android.os.Environment.getExternalStorageDirectory()}/${where.first}/${where.second}"
++    }
++
+     /** Whether the app may write to [uri] (a document the user picked with write access). */
+     fun canWrite(uri: Uri): Boolean {
+         if (uri.scheme == ContentResolver.SCHEME_FILE) return uri.path?.let { File(it).canWrite() } == true
++        // the document lies where the app can reach it: it is written there, whatever its provider says
++        if (originalPath(uri)?.let { File(it).canWrite() } == true) return true
+         // a provider that says its document can't be written refuses whatever access the picker
+         // granted (Android's media documents, which the picker's Recent shows: "Media is read-only")
+         if (DocumentsContract.isDocumentUri(context, uri) && documentFlags(uri)?.let { it and DocumentsContract.Document.FLAG_SUPPORTS_WRITE == 0 } == true) return false
+@@ -261,6 +343,12 @@ class DocumentFiles(private val context: Context) {
+         /** The most the copies of shared files take with Keep copies off (#239). */
+         const val SHARED_COPIES_BUDGET = 200L * 1024 * 1024
+ 
++        /** The provider behind "Internal storage" documents, whose ids are `primary:path`. */
++        private const val EXTERNAL_STORAGE_DOCUMENTS = "com.android.externalstorage.documents"
++
++        /** The provider behind the Download folder, whose ids are `msf:number` or `raw:path`. */
++        private const val DOWNLOADS_DOCUMENTS = "com.android.providers.downloads.documents"
++
+         /**
+          * A file name without path separators or control characters, ending in `.pdf` unless it
+          * is a Word document's, which keeps its own extension (the engine reads it by it).
+diff --git a/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt b/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt
+index 424fcf3..282a47a 100644
+--- a/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt
++++ b/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt
+@@ -188,6 +188,9 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+     companion object {
+         /** Every window's view model (#152), for what one window must know of the others. Main thread only. */
+         private val windows = mutableListOf<AppViewModel>()
++
++        /** How long after an edit (ms) the file itself is written, so a burst of marks is one save. */
++        private const val WRITE_BACK_DELAY_MS = 1200L
+     }
+ 
+     init {
+@@ -654,6 +657,12 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+             }
+             refresh(doc)
+             val src = doc.source
++            // worked on where it already lies (All files access): the engine's own save wrote that
++            // file, so there is nothing to copy back and no chance of a second, annotated copy
++            if (src != null && files.isOriginal(src, doc.file)) {
++                doc.notWrittenBack = false
++                return true
++            }
+             if (src != null && src.scheme == "content") {
+                 if (!doc.writable) {
+                     doc.notWrittenBack = true
+@@ -674,6 +683,25 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+         }
+     }
+ 
++    /** Jobs saving a document back into its file a moment after its last edit, one per document. */
++    private val writeBackJobs = HashMap<ULong, kotlinx.coroutines.Job>()
++
++    /**
++     * Write [doc] back into its own file shortly after an edit, so the original is current without
++     * the user having to close the document first. Quiet, and skipped for a document that is
++     * read-only (the close-time prompt still offers a copy) or one already saved where it lies.
++     */
++    private fun writeBackSoon(doc: OpenDocument) {
++        val src = doc.source ?: return
++        if (!doc.writable || files.isOriginal(src, doc.file)) return
++        writeBackJobs.remove(doc.id)?.cancel()
++        writeBackJobs[doc.id] = viewModelScope.launch {
++            delay(WRITE_BACK_DELAY_MS)
++            save(doc, quiet = true)
++            writeBackJobs.remove(doc.id)
++        }
++    }
++
+     /** Read the document's state from the engine again (after an edit, undo or save). */
+     suspend fun refresh(doc: OpenDocument) {
+         val eng = engine ?: return
+@@ -711,6 +739,10 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+                 val r = eng.tool(name, args + ("doc" to doc.id))
+                 refresh(doc)
+                 onDone(r)
++                // the file itself is written a moment after the edit, not only when the document is
++                // closed: annotate, then leave the app (or have Android kill it) and the original
++                // still has the marks
++                writeBackSoon(doc)
+             } catch (e: MobileException) {
+                 tell(e.userMessage)
+                 // a grid that moved its pages in advance puts them back
+@@ -4308,6 +4340,23 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+         accessRequests.trySend(Unit)
+     }
+ 
++    /** Whether this build may reach the phone's storage itself, so a document saves into itself. */
++    var inPlaceSaving by mutableStateOf(files.allFilesAccess())
++        private set
++
++    /** The activity opens the phone's "All files access" page for this app. */
++    val allFilesRequests = Channel<Unit>(Channel.CONFLATED)
++
++    /** Ask for "All files access": the switch that lets a document be saved into its own file. */
++    fun requestInPlaceSaving() {
++        allFilesRequests.trySend(Unit)
++    }
++
++    /** Re-read the grant after the phone's settings page closes. */
++    fun refreshInPlaceSaving() {
++        inPlaceSaving = files.allFilesAccess()
++    }
++
+     /** The folders On this device lists, with their names. */
+     fun localFolders(): List<Pair<Uri, String>> {
+         val app = getApplication<Application>()
+@@ -4340,6 +4389,8 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+     fun onResumed() {
+         pdfRecentsCards = appPrefs.getBoolean(PDF_RECENTS_CARDS, false)
+         notes.reload()
++        // the phone's "All files access" page may have been left with the grant on
++        refreshInPlaceSaving()
+         val had = hasFileAccess
+         hasFileAccess = com.chethan616.clearpdf.engine.LocalFiles.hasAccess(getApplication())
+         if (hasFileAccess && !had) scanLocal(force = true)
+diff --git a/android/app/src/main/java/com/chethan616/clearpdf/ui/desk/SettingsScreen.kt b/android/app/src/main/java/com/chethan616/clearpdf/ui/desk/SettingsScreen.kt
+index 3e0117f..4c09413 100644
+--- a/android/app/src/main/java/com/chethan616/clearpdf/ui/desk/SettingsScreen.kt
++++ b/android/app/src/main/java/com/chethan616/clearpdf/ui/desk/SettingsScreen.kt
+@@ -243,6 +243,12 @@ private fun SettingsRoot(vm: AppViewModel, openHomeCategories: () -> Unit, openL
+                     stringResource(R.string.preview_preferred_apps),
+                     { com.chethan616.clearpdf.preview.configurePreferredApps(context) }, chevron = true)
+                 ToggleRow(LucideIcons.HardDrive, Candy.Mint, stringResource(R.string.settings_keep_copies), stringResource(R.string.settings_keep_copies_body), vm.keepCopies) { vm.updateKeepCopies(it) }
++                SettingRow(
++                    LucideIcons.HardDrive, Candy.Mint, stringResource(R.string.settings_save_into_file),
++                    { vm.requestInPlaceSaving() },
++                    value = stringResource(if (vm.inPlaceSaving) R.string.settings_save_into_file_on else R.string.settings_save_into_file_allow),
++                    chevron = true,
++                )
+                 ToggleRow(LucideIcons.FolderOpen, Candy.Sky, stringResource(R.string.settings_open_button), stringResource(R.string.settings_open_button_body), vm.openButtonInViewer) { vm.updateOpenButtonInViewer(it) }
+                 ToggleRow(
+                     LucideIcons.PanelsTopLeft, Candy.Sky, stringResource(R.string.settings_pdf_recents_cards),
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+index f65b199..068d925 100644
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -1859,6 +1859,12 @@
+     <string name="lock_note_unlock">Unlock note</string>
+     <string name="lock_note_locked">Locked</string>
+     <string name="lock_needs_screen_lock">Set a screen lock in Android settings first</string>
++    <!-- In-place saving: the phone's "All files access" grant, which lets a PDF be written where
++         it lies instead of being offered back as a copy (this build's change) -->
++    <string name="settings_save_into_file">Save into the file itself</string>
++    <string name="settings_save_into_file_on">On</string>
++    <string name="settings_save_into_file_allow">Allow</string>
++    <string name="settings_save_into_file_body">Lets a PDF be annotated where it already is, so the original file changes instead of a copy being made.</string>
+     <string name="settings_keep_copies">Keep copies of opened files</string>
+     <string name="settings_keep_copies_body">Recent reopens every file other apps shared. Off, it keeps only the latest ones, up to 200 MB</string>
+     <string name="home_open_in_new_window">Open in new window</string>
+-- 
+2.47.3
+
