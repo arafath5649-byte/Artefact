@@ -80,6 +80,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: artefact-in-place-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: android/app/build/outputs/apk/Fast/*.apk
           if-no-files-found: error
           retention-days: 7
