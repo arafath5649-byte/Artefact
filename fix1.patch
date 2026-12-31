@@ -20,6 +20,25 @@ index f465cac..9928b64 100644
              echo "::error::The app asks for a permission it must not have (see above)"
              exit 1
            fi
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index e0fd0ea..f4e43cf 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -283,6 +283,14 @@ android {
+     }
+ 
+     signingConfigs {
++        // This fork carries its own key (ci/debug.keystore), so every build is signed with the same
++        // key and installs straight over the last one, keeping its recents and bookmarks.
++        getByName("debug") {
++            storeFile = file("../ci/debug.keystore")
++            storePassword = "android"
++            keyAlias = "androiddebugkey"
++            keyPassword = "android"
++        }
+         if (releaseKeystore != null) {
+             create("release") {
+                 storeFile = releaseKeystore
 diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
 index db89340..7b9630f 100644
 --- a/android/app/src/main/AndroidManifest.xml
@@ -182,7 +201,7 @@ index 2f01a6b..cc3d587 100644
           * A file name without path separators or control characters, ending in `.pdf` unless it
           * is a Word document's, which keeps its own extension (the engine reads it by it).
 diff --git a/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt b/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt
-index 424fcf3..37d7d4d 100644
+index 424fcf3..1196570 100644
 --- a/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt
 +++ b/android/app/src/main/java/com/chethan616/clearpdf/ui/AppViewModel.kt
 @@ -188,6 +188,9 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
@@ -204,9 +223,14 @@ index 424fcf3..37d7d4d 100644
              loadLinks(eng, doc)
              doc.controller.nightMode = savedNightMode
              if (savedPageMode != doc.viewer.mode) doc.viewer.switchMode(savedPageMode)
-@@ -654,6 +659,12 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -652,8 +657,16 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+             if (doc.info.dirty) {
+                 if (doc.isOffice) eng.command { saveOffice(doc.id, doc.file.absolutePath) } else eng.tool("doc_save", mapOf("doc" to doc.id))
              }
-             refresh(doc)
+-            refresh(doc)
++            // only the document's state: a save writes the file, it cannot change its links,
++            // comments or widgets, and reading those back page by page made a save slow to finish
++            refreshInfo(doc)
              val src = doc.source
 +            // worked on where it already lies (All files access): the engine's own save wrote that
 +            // file, so there is nothing to copy back and no chance of a second, annotated copy
@@ -217,12 +241,13 @@ index 424fcf3..37d7d4d 100644
              if (src != null && src.scheme == "content") {
                  if (!doc.writable) {
                      doc.notWrittenBack = true
-@@ -674,6 +685,27 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -674,6 +687,36 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
          }
      }
  
 +    /** A save asked for by the Save button, while it runs: one at a time, never two at once. */
-+    private var savingNow = false
++    var savingNow by mutableStateOf(false)
++        private set
 +
 +    /**
 +     * Write the document into its own file at once, and say where it went. In-place saving needs no
@@ -231,6 +256,7 @@ index 424fcf3..37d7d4d 100644
 +     */
 +    fun saveNow(doc: OpenDocument) {
 +        if (savingNow) return
++        // the button turns at once; the file is written for as long as the file takes
 +        savingNow = true
 +        viewModelScope.launch {
 +            try {
@@ -242,10 +268,17 @@ index 424fcf3..37d7d4d 100644
 +        }
 +    }
 +
++    /** The document's state from the engine, without the page-by-page lists only an edit changes. */
++    private suspend fun refreshInfo(doc: OpenDocument) {
++        val eng = engine ?: return
++        val info = runCatching { eng.command { document(doc.id) } }.getOrNull() ?: return
++        doc.update(info)
++    }
++
      /** Read the document's state from the engine again (after an edit, undo or save). */
      suspend fun refresh(doc: OpenDocument) {
          val eng = engine ?: return
-@@ -705,6 +737,12 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -705,6 +748,12 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
          onError: () -> Unit = {},
          onDone: (JSONObject) -> Unit = {},
      ) {
@@ -258,7 +291,7 @@ index 424fcf3..37d7d4d 100644
          val eng = engine ?: return
          viewModelScope.launch {
              try {
-@@ -744,6 +782,9 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -744,6 +793,9 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
              readingModeBlocked = tool
              return
          }
@@ -268,7 +301,7 @@ index 424fcf3..37d7d4d 100644
          val info = doc.info
          val blocked = when (tool) {
              ViewerTool.Comment, ViewerTool.Markup, ViewerTool.Draw, ViewerTool.Text, ViewerTool.Measure -> !info.allowsAnnotation
-@@ -1458,6 +1499,7 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -1458,6 +1510,7 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
  
      /** Mark text with [markup]: [rects] (points, one per line) on [page]. */
      fun addMarkup(doc: OpenDocument, markup: TextMarkup, page: Int, rects: List<FloatArray>, color: androidx.compose.ui.graphics.Color, opacity: Float, contents: String? = null) {
@@ -276,7 +309,7 @@ index 424fcf3..37d7d4d 100644
          val quads = rects.map { r -> listOf(r[0], r[1], r[2], r[1], r[0], r[3], r[2], r[3]).map { it.toDouble() } }
          runTool(
              doc, "comment_add",
-@@ -4308,6 +4350,35 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -4308,6 +4361,35 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
          accessRequests.trySend(Unit)
      }
  
@@ -312,7 +345,7 @@ index 424fcf3..37d7d4d 100644
      /** The folders On this device lists, with their names. */
      fun localFolders(): List<Pair<Uri, String>> {
          val app = getApplication<Application>()
-@@ -4340,6 +4411,8 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
+@@ -4340,6 +4422,8 @@ class AppViewModel(app: Application, private val saved: SavedStateHandle) : Andr
      fun onResumed() {
          pdfRecentsCards = appPrefs.getBoolean(PDF_RECENTS_CARDS, false)
          notes.reload()
@@ -353,24 +386,34 @@ index 3e0117f..4c09413 100644
                  ToggleRow(
                      LucideIcons.PanelsTopLeft, Candy.Sky, stringResource(R.string.settings_pdf_recents_cards),
 diff --git a/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerBars.kt b/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerBars.kt
-index 8d06bfe..645c1a9 100644
+index 8d06bfe..00f3f94 100644
 --- a/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerBars.kt
 +++ b/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerBars.kt
-@@ -124,6 +124,13 @@ fun ViewerTopBar(
+@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
+ import androidx.compose.foundation.horizontalScroll
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
++import androidx.compose.material3.CircularProgressIndicator
+ import androidx.compose.foundation.layout.BoxWithConstraints
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.Row
+@@ -124,6 +125,15 @@ fun ViewerTopBar(
      onSearch: (() -> Unit)?,
      onShare: () -> Unit,
      onMore: (Rect) -> Unit,
 +    /** Write the document into its file now (this build's Save button); null hides it. */
 +    onSave: (() -> Unit)? = null,
-+    /** Marks are waiting to be written into the file: the title carries a dot and Save lights up. */
++    /** Marks are waiting to be written into the file: the Save button glows green. */
 +    unsaved: Boolean = false,
++    /** The file is being written right now: the Save button shows a turning indicator. */
++    saving: Boolean = false,
 +    /** Reading lock: on, the document takes no marks (this build's change); null hides the padlock. */
 +    onToggleLock: (() -> Unit)? = null,
 +    locked: Boolean = false,
      contentAlpha: Float = 1f,
      /**
       * The title pill, Undo and Share while More is its menu: they step aside (0) so the menu doesn't
-@@ -189,6 +196,26 @@ fun ViewerTopBar(
+@@ -189,6 +199,29 @@ fun ViewerTopBar(
                  enabled = minOf(contentAlpha, besideMenu) > 0.5f,
              )
              val ready = { minOf(contentAlpha, besideMenu) > 0.5f }
@@ -378,12 +421,15 @@ index 8d06bfe..645c1a9 100644
 +            // while marks are waiting, so "is it saved?" is answered at a glance, and nothing else
 +            // on screen says it.
 +            if (onSave != null) GlassCircle(
-+                onClick = { if (ready()) onSave() },
++                onClick = { if (!saving && ready()) onSave() },
 +                modifier = Modifier.graphicsLayer { alpha = minOf(contentAlpha, besideMenu).coerceIn(0f, 1f) },
-+                tint = if (unsaved) Candy.Mint else Color.Unspecified,
++                tint = if (saving || unsaved) Candy.Mint else Color.Unspecified,
 +                label = stringResource(R.string.viewer_save_now),
 +            ) {
-+                GlassIcon(LucideIcons.Save, null, Modifier.size(19.dp))
++                // writing a large file takes a second or two: the button says so at once, so a tap
++                // never looks ignored
++                if (saving) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
++                else GlassIcon(LucideIcons.Save, null, Modifier.size(19.dp))
 +            }
 +            // Reading lock: a padlock that stops marks being made while reading
 +            if (onToggleLock != null) GlassCircle(
@@ -398,16 +444,17 @@ index 8d06bfe..645c1a9 100644
                  onClick = { if (ready()) (onOpen ?: onShare)() },
                  modifier = Modifier.graphicsLayer { alpha = minOf(contentAlpha, besideMenu).coerceIn(0f, 1f) },
 diff --git a/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerScreen.kt b/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerScreen.kt
-index 87f5466..02edb96 100644
+index 87f5466..58cd598 100644
 --- a/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerScreen.kt
 +++ b/android/app/src/main/java/com/chethan616/clearpdf/ui/viewer/ViewerScreen.kt
-@@ -446,6 +446,11 @@ fun ViewerScreen(vm: AppViewModel, doc: OpenDocument) {
+@@ -446,6 +446,12 @@ fun ViewerScreen(vm: AppViewModel, doc: OpenDocument) {
                              tabCount = vm.openDocuments.size,
                              onTabs = if (doc.isOffice) null else ({ showTabs = true }),
                              onShare = { vm.share(doc) },
 +                            onSave = if (vm.readingMode) null else ({ vm.saveNow(doc) }),
 +                            // marks held in memory but not yet written into the file
 +                            unsaved = doc.info.dirty || doc.notWrittenBack,
++                            saving = vm.savingNow,
 +                            onToggleLock = if (vm.readingMode) null else ({ vm.toggleReadingLock(doc) }),
 +                            locked = doc.locked,
                              onOpen = if (vm.openButtonInViewer) ({ vm.openAnother(doc) }) else null,
@@ -436,3 +483,63 @@ index f65b199..496a8d6 100644
      <string name="settings_keep_copies">Keep copies of opened files</string>
      <string name="settings_keep_copies_body">Recent reopens every file other apps shared. Off, it keeps only the latest ones, up to 200 MB</string>
      <string name="home_open_in_new_window">Open in new window</string>
+diff --git a/android/ci/debug.keystore b/android/ci/debug.keystore
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e7a3901df9b7288f4a53fbc58d2e195b955de44
+GIT binary patch
+literal 2666
+zcma)8XE+;*8cre-F{7fyF=CY(X=27`Ikc#85aXa~)e1$M);dTkMrzck2x`>U8Z}yK
+zRE*wQb*yL=rPL}lYo4O6``r8VJoneVKfdSvzW4p!@8|n`7z(>52*`q=u)`rRxmcsv
+zeJ&srm``B`f+?_L3<dTVhQiwZUlMCAn8I3hN<TfV5(vkCT%7DcP(FoK_mtGec>Z*-
+za$)Q-xW7kEj64_tIY(2+?@MojqtD`4^e$amdQfo_1d@S+fG7+ngzeuKK`>STMg#(L
+zi8TUxuz-PbV0b#*P|$nrTD0af-;j90);TZ*Jd`({KL)*Ld1>yG(!~MbE$<I{dr_gO
+z6)P(1ehRD4Y(5rnmPz?{psdg((E+Rdli8ccvZdo9{d{rUjl5ZnBS&pV#mwyn2aahS
+zp&jV!$5mls62X^Ry1c)=TlfDgQ;ADyVRljxCdLNWg0kG3>!QfB(z2U;^V^!ccSRYL
+zw0dths2%^#jz~?o{lJ(!dUEd{1Rzov+gfK7wV<@<K%iM5k0bTov8-?nmeniem??HQ
+zZHQ}Pj}6o=Ug;o9k-vc9nT?_Rv|>X>0n2<lo@YYBaod!5WlDRBZ-m0ui*wltXQ!Kb
+zHXORwfu5*6_*Q6rb-htA;i8Y=g!k8`Ok7_@5UFv;?wQDPxY$ATxw2r@gUfh4?Rj(1
+z0D2d7#iy*YNBgjckH&c-b@j+`pQF_IfJ7wk-1rNr&o&{sj5yGz?&Vfock{0de271{
+zA+UlpeKccDCE$q#C&aunhrc`D(87&pm-=-AtulUe?|K|ekY*7u9d<C+l~RO1VD2%=
+z-LXIpRO|L3+5P)A%jLz8m4q$LRP7Rx1TwqpWHQ7>UVQsaMEHbZNk%ekLpVA8qxfMJ
+zYUp{LqP9F7DlJAxZ~AR`JfJb--ODE5g1$gW(=a(G_uT%?NpZOJMp(+NEQ{8D%Qa;|
+z*~m8{!8tWb;0vC$W8cm<UzAMjk@g3FwUz8CA$n3)1Q+vT=<HAAJI8bP?}Ow8_DtOl
+zHlL15nvKzCP4Vmc#Ppl97p@V${wOofdpi|LEi(CTzo&bLI6W}1KI7n@HFh@)yU@Vl
+zAiiN-t-zLFaShKgW;Y8H-GVV`703>zTqLM&^lp4r^_kBcdIP{?W}l2#M%TilzVm3u
+zlcd?mAivS$R1t9B#d0ubcF!e7Om<;~SyoqyH@`Z;bPxL!U&2HxJDKJv3f1GTyN8FL
+z)XXz=73v2`GKy%y89xXUUiKj)$Ypfm&2?E~JHY05Ifd$JJJ5?&0HJuZYb55QXF=Se
+z)+;3!ebtj5<S&+iyrSWLajqx5zNtNQ{ru9;Qzc?J6Qiz=S-6zA=Pb-zyS3#`{;fn2
+zSwuRsbT@8_-#RI<9vBwZV`21Zv4A)0Pdnri?GFu*YZZ5kev<w`6~4QH$F=3`aY;^F
+zkmqHX(%zi=y1%%~`}^I0>>#e=S>&-rhGXISm#8f}2MLD?Ds{(w$GZ8?J|r^a<GKT$
+zGzEtQA4}wD*$n^oJz~<NhH6M5*>(JIQ>Pbj(#wX{#Ep2WgG0^uN!z7kGU=TT^yT>6
+z>v_+tZ=9bDBv8r<eSMYDSiYix^Yfb0HEdIFOVH`%0*X-m^Dm^{tSp<w1je86OlZhv
+zO<5ofpPWs`oR|cX$IyyNiO<W<$JihFCBwXmx^j|iQX)78Q92`z_}7LT1_o+jjQekp
+zlTzua>z%5;xG&i{IeXqjvDj~_POgdN9y1J)A$ARo>Jwga*j1CVx%P1ZMbBBiZ+GOw
+z`6;hsfwr2CCljSUrj>`xreV358i>{)mw)9DN&W$#Ra|(#*q^)^>DoVhd%bvcz~%Wz
+zmB(4mlot(!8`DysSac^}sW!jV5qWxcxVW-iNTt^%CCAMVG7^`aRvCZ~y-Z?sbjT+1
+zZuP8Rk)o<^oDp2d;xURp;}V9zqC`ajt^j|4JAeoX01!^m9pC|Q0|WxR0KTVPC`SD6
+zb$%=Ye8!sK=YhhiYv9z>Fe+GO6=f9+1&sZ<1cl^Nz!ImFC<q8R1%ba6;QtD4!7jc=
+zx)?iyIZb<^-zAW3&?W}`e}X&4O6H-L!NbHm=Iz(rXHQ)3QCRXbb=O=Ww`P*P1p<pZ
+zUWWqA=d!Ui0ujGVv_3DJJ2RA32^x{eh3iKxcW9{I<1-4Z7*^El@uDQP&GM;JMb!9d
+ztq3E{h*tlT`n0@XHK$oV%c&xDrDodfJ`u_M&&Xk3_7SV~O-QLw(GpcdF+y8pQ=I0~
+z=t?qhZ;k#ZtZBQKeqlUfvoP0EYI2l0hEHtQn5r%2YgmPq5+Xz*qv#CQDqTzKRsC)Q
+z2Ns4cbZKkR*y0^E8d4Nh<fI4PHZ4|HM*mpo2c#*Q4bAP1be>!Hq%qCnKy|mwl*#Li
+zvT%<lnF1R2y^;da!N#_7!M8Tj6o^(<5GU<E>sbE2FO-3{Alj0(_F{*Od|T}(>)OEG
+zTF!}HhozmuiuWQ~h(=34pO1jX!Uffp^?Pvf%AlwD+EYOm9r?Nnw-4+l?)Y|&B{2E8
+zg<hf;(CDFr%Lfx*xxC^(y9N?t1VZ;)XlrGTa&3~K_BKXKPzR;tg2o?g3@--NIRw*t
+zRBE;%EF=?JG)THrd7t8>7w>&7B>OgxkY;t;gEZxW(8e%@hJ(qY{+Yr<2r8|4bR-T;
+zKjh!4Lm96;oPH^$CKUI53}xMk9e%q;$}F9b9Dv1fIjdWAlh5*z`-JeLB$7_c1nVVM
+zk9j>~X>$ap;C_E>yxbU-ldn>%im5gfeft7faGUK`tKqNc)HB2L<``%ZJpCcJWPHkK
+z`QAdg6R!4m(VNiH*!o<u`R9jp32qZkWU{^TR7pQykjKFjt_q11m9F}Q-}K;zU{oqJ
+zz<l_Z_i^yMSM@)UYUB)dA)XhDLrwq6t;_fj;%}^Gkg)mQ${URgIR2yoBe~a}!#541
+zqG6Wa=~aMuX_~2JA^$5Y2h{88EIS-4FIc#_Xk<^GzAO0jMWXhGPK0Hq-uJHrp?jH=
+zhIbP)rnzs_m>jJ5{gHGCd{^)#C}3V<*tuwx14mWdP2+V)KQ@nY2M!guyq@>9wau#v
+z7Ik$?^zms6?YgZvK3h&6OdPYx+&d5*%D#}LQ}3(Hnj!t7Pgx+@z1YI`igkpFtyV~(
+zYpC;(R#ZL_v7FSZ0LZ%SF&tdGg*;Zh;1Qh31R^xW<0%yosae0|#JrTGSO{a*{#9m$
+zupoD8?jwMjhpED^UA(sCF!vApLo;3XUcPV8JNuxFm%cGC`>Ix+jmEufpO+1%@)Ra(
+z2SHcVb9uz|#qQsX?IkeYGA(g3OGEUxdBPT{7&8nO!}at30s&b8VAOlV79#uOIj)#N
+z?l>n>#K7Ar1F4u-wOL0fpSm|GlHOp%qh{0T8`J{HJeEh_4fl1x)Y$rpe?`PU0rBd-
+A^Z)<=
+
+literal 0
+HcmV?d00001
+
